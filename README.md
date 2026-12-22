@@ -1,0 +1,42 @@
+<img src="assets/keytide.png" width="96" alt="KeyTide icon">
+
+# KeyTide - Piano Autoplayer
+
+*You keep the rhythm. KeyTide finds the keys.*
+
+A small Windows app for QWERTY virtual pianos. Originally made for Roblox pianos, it also works on websites and games that use the same key layout.
+
+It does **not** play a song by itself: each press of `-` `=` `[` `]` types the next note or chord from your sheet. You keep the rhythm.
+
+## Features
+- Humanized timing (chord spread, uneven release, gradual tempo drift)
+- Note display in keyboard letters or piano notation (C4, D#3...)
+- Animated interface, streaks and levels
+- Optional Auto Hide: the window tucks to the side while you play
+
+## Download and build
+Requires Windows and MinGW-w64 (g++). Run `build.bat`, or:
+
+```
+windres app.rc -O coff -o app.res
+g++ -std=c++17 -O2 -municode -mwindows -static src/KeyTide.cpp app.res -o KeyTide.exe -lcomctl32 -lwinmm -lgdiplus -ladvapi32 -lshell32
+```
+
+## How to use
+1. Paste a sheet into the **Sheet** box (try [vp-sheets.arijan.dev](https://vp-sheets.arijan.dev)).
+2. Click **Play**, then click on your game or website.
+3. Press `-` `=` `[` `]` in time with the music. Hold to sustain, release to lift.
+
+Keys inside `[brackets]` play together.
+
+## Known limitation
+The `^` symbol in sheets is currently skipped.
+
+## Disclaimer
+Some games and servers don't allow tools that send key presses. Check the rules and use at your own risk. This project is not affiliated with Roblox or VP Sheets. Sheet music from third parties belongs to its respective owners.
+
+## Contributing
+Issues and pull requests are welcome.
+
+## License
+[MIT](LICENSE) © 2026 TintStock
