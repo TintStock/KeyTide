@@ -14,6 +14,18 @@ It does **not** play a song by itself: each press of `-` `=` `[` `]` types the n
 - Animated interface, streaks and levels
 - Optional Auto Hide: the window tucks to the side while you play
 
+## New in 1.2.0
+- "What's new" screen on first launch
+- Smarter human timing: reaction time, rolled chords, two-hand offsets
+- Human feel setting: Tight, Natural, Loose
+
+## New in 1.1.0
+- Sheet library
+- Configurable play shortcuts
+- Invalid characters (`" : . , ^ ~ - =`) removed from sheets
+- Back, Restart and clickable progress bar
+- New animations
+
 ## Download and build
 Requires Windows and MinGW-w64 (g++). Run `build.bat`, or:
 
@@ -29,8 +41,8 @@ g++ -std=c++17 -O2 -municode -mwindows -static src/KeyTide.cpp app.res -o KeyTid
 
 Keys inside `[brackets]` play together.
 
-## Known limitation
-The `^` symbol in sheets is currently skipped.
+## Note
+`^` is removed from sheets, so A#2 is not played.
 
 ## Disclaimer
 Some games and servers don't allow tools that send key presses. Check the rules and use at your own risk. This project is not affiliated with Roblox or VP Sheets. Sheet music from third parties belongs to its respective owners.
