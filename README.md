@@ -14,6 +14,28 @@ It does **not** play a song by itself: each press of `-` `=` `[` `]` types the n
 - Animated interface, streaks and levels
 - Optional Auto Hide: the window tucks to the side while you play
 
+## 1.5.2 (Final)
+KeyTide by ColorStock's / TintStock's is not officially dead, but its Owner has practically stopped active development and moved on to other things. From now on, the Owner will only fix bugs if there really is one. Thank you for playing.
+
+- 96 theme looks (24 themes, 4 variations)
+- Animated search in the Library
+
+## New in 1.4.9
+- 24 color themes (60-30-10) on their own screen
+- Library buttons now animate in
+
+## New in 1.4.8
+- Library search, favorites, .txt import/export and saved position per song
+- Color themes (60-30-10): Tide, Forest, Plum, Paper
+
+## New in 1.4.0
+- New layout: stage on top, Play in the center, menu at the bottom
+- Smoother animations (flying notes, gliding menu marker, hover lift)
+- Cached drawing and fewer wake-ups while animating
+
+## New in 1.3.0
+- Optimized drawing, lower idle CPU use and a smaller executable
+
 ## New in 1.2.0
 - "What's new" screen on first launch
 - Smarter human timing: reaction time, rolled chords, two-hand offsets
@@ -31,7 +53,7 @@ Requires Windows and MinGW-w64 (g++). Run `build.bat`, or:
 
 ```
 windres app.rc -O coff -o app.res
-g++ -std=c++17 -O2 -municode -mwindows -static src/KeyTide.cpp app.res -o KeyTide.exe -lcomctl32 -lwinmm -lgdiplus -ladvapi32 -lshell32
+g++ -std=c++17 -O2 -flto -s -ffunction-sections -fdata-sections -Wl,--gc-sections -municode -mwindows -static src/KeyTide.cpp app.res -o KeyTide.exe -lcomctl32 -lwinmm -lgdiplus -ladvapi32 -lshell32 -lcomdlg32
 ```
 
 ## How to use

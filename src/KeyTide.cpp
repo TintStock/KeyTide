@@ -15,6 +15,7 @@
 #include <mmsystem.h>
 #include <objidl.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #include <cmath>
 using std::min; using std::max;
 #include <gdiplus.h>
@@ -69,6 +70,7 @@ static bool RealNotes = true;
 static int Combo = 0, Best = 0, Total = 0;          // Total de toques = experiência
 static std::wstring ToastText;
 static bool Animating = true;
+static unsigned TextVersion = 0;
 static double LastHit = 0;
 static float Toast = 0, Scale = 1;   // Scale = DPI da tela (texto nítido)
 static float Intro = 0, Ripple = 1, RippleX = 0, RippleY = 0, Glow = 0;
@@ -79,8 +81,19 @@ static std::vector<size_t> History;                // para voltar trechos
 static bool Capturing = false;
 static int SongPage = 0, Confirm = -1;
 static HWND hEditName = nullptr;
+static HWND hEditSearch = nullptr;
+static std::vector<int> View;                  // músicas visíveis (busca + favoritas)
+static std::set<std::wstring> Favs;
+static std::wstring CurrentSong;               // nome da música aberta da biblioteca
+static bool FavOnly = false;
+static Spring SearchOpen{ 0, 0, 0, 240, 20 };   // 0 = só a lupa, 1 = campo aberto
+static float RowsT = 0;                        // relógio da entrada das linhas
+static Spring RowShift[5];                     // linhas deslizam ao mudar de lugar
 static Spring Tide{ 0, 0, 0, 60, 7 };
 static float Energy = 0, Phase = 0;
+static float Fly = 1;                          // nota voando da fila para o palco
+static Spring Glide{ 24, 0, 24, 300, 22 };     // marcador que desliza no menu de baixo
+static double FrameLast = 0, FramePeriod = 1000.0 / 60;
 
 static const wchar_t* Invalid = L"\":.,^~-=";
 static std::wstring Clean(const std::wstring& in, int* removed = nullptr) {
@@ -212,6 +225,7 @@ static void Burst(float x, float y) {
 static void UpdateUI() {
     Slide.x = 60; Slide.v = 0;
     Glow = 1;
+    Fly = 0;
     double hit = NowMs();
     Combo = hit - LastHit < 2500 ? Combo + 1 : 1;   // sequência sem pausas longas
     LastHit = hit;
@@ -225,7 +239,7 @@ static void UpdateUI() {
     if (Total % 100 == 0) cheer = L"Level up!";
     if (cheer) {
         ToastText = cheer; Toast = 3;
-        for (int i = 0; i < 40; i++) Burst(60 + 11.0f * i, 505);
+        for (int i = 0; i < 40; i++) Burst(60 + 11.0f * i, 170);
     }
     if (DisplayMusic.find_first_not_of(L" \r\n\t/^", CurrentPos) == std::wstring::npos) {
         ToastText = L"Song complete. Nicely played!";
@@ -233,7 +247,7 @@ static void UpdateUI() {
         std::uniform_real_distribution<float> px(20, 540), vx(-60, 60), vy(-420, -160);
         for (int i = 0; i < 90; i++) Particles.push_back({ px(Gen), 650, vx(Gen), vy(Gen), 1.6f, i % 2 });
     }
-    for (size_t i = 0; i < CurrentPressedPreview.size(); i++) Burst(50 + 46.0f * i, 505);
+    for (size_t i = 0; i < CurrentPressedPreview.size(); i++) Burst(50 + 46.0f * i, 180);
 }
 
 static int Feel = 1;   // 0 = Tight, 1 = Natural, 2 = Loose
@@ -247,10 +261,6 @@ static int Pitch(wchar_t ch) {
 }
 
 static void PressNextNote() {
-    int len = GetWindowTextLengthW(hEditSheet);
-    DisplayMusic.assign(len, L'\0');
-    GetWindowTextW(hEditSheet, &DisplayMusic[0], len + 1);
-
     History.push_back(CurrentPos);
     std::wstring keys = GetNextKeys(DisplayMusic);
     if (keys.empty()) return;
@@ -376,24 +386,97 @@ static void Tick() {
 
 using namespace Gdiplus;
 
-static const Color Navy(20, 33, 61), Cream(244, 237, 224), Coral(255, 92, 77), Soft(33, 49, 84), Muted(160, 166, 184);
+// Regra 60-30-10: principal (fundo), secundária (cartões e texto) e acento.
+struct Theme { const wchar_t* name; DWORD main, second, accent; };
+static const int ThemeCount = 24;
+static const Theme Themes[ThemeCount] = {
+    { L"Tide", 0x14213D, 0xF4EDE0, 0xFF5C4D },
+    { L"Forest", 0x1E3A2F, 0xF1EBDA, 0xD9822B },
+    { L"Plum", 0x2D1E3E, 0xF3EAF5, 0xD94A8C },
+    { L"Paper", 0xF3EFE6, 0x24344D, 0xC4472F },
+    { L"Ocean", 0x0B3A53, 0xE6F4F1, 0xE8734A },
+    { L"Midnight", 0x101024, 0xE8E8F5, 0x7C6CF0 },
+    { L"Graphite", 0x25272B, 0xECECEC, 0xD9A300 },
+    { L"Wine", 0x3D1424, 0xF6E6E1, 0xD1843F },
+    { L"Coffee", 0x33241C, 0xF2E5D3, 0xC8743C },
+    { L"Ember", 0x2A1810, 0xFBE9D7, 0xE4572E },
+    { L"Aurora", 0x0F2A33, 0xE4F7EF, 0x2FA886 },
+    { L"Synthwave", 0x1B1038, 0xF5E9FF, 0xE5399B },
+    { L"Neon", 0x0D1117, 0xE6EDF3, 0x2EA043 },
+    { L"Ruby", 0x4A0F1E, 0xFBEAEA, 0xD89B2B },
+    { L"Royal", 0x172A6B, 0xEEF0FA, 0xC99A1E },
+    { L"Slate", 0x2F3E4E, 0xEEF2F5, 0xE0685C },
+    { L"Sakura", 0xFBEAEF, 0x4A2838, 0xC93F6E },
+    { L"Mint", 0xE6F5EC, 0x1F3D33, 0xD1603D },
+    { L"Sky", 0xE8F3FC, 0x1D3557, 0xD6455A },
+    { L"Latte", 0xEFE2D0, 0x4B3426, 0xA8552F },
+    { L"Lavender", 0xEEE9F8, 0x362B59, 0x8A52C7 },
+    { L"Lemon", 0xFBF5D5, 0x3B3A2A, 0xB86B00 },
+    { L"Peach", 0xFDEBDD, 0x45291F, 0xD4543A },
+    { L"Snow", 0xF7F8FA, 0x1F2430, 0x2D6CDF } };
+static int ThemeId = 0;
+static float Blend = 1;                        // transição entre temas
+static Color Navy, Cream, Coral, Soft, Muted, OldMain, OldSecond, OldAccent;
+static Color Rgb(DWORD c) { return Color(255, (BYTE)(c >> 16), (BYTE)(c >> 8), (BYTE)c); }
+static Color Mix(Color a, Color b, float t) {
+    auto m = [t](int x, int y) { return (BYTE)(x + (y - x) * t); };
+    return Color(255, m(a.GetR(), b.GetR()), m(a.GetG(), b.GetG()), m(a.GetB(), b.GetB()));
+}
+static Color Fade(Color c, int a) { return Color((BYTE)a, c.GetR(), c.GetG(), c.GetB()); }
+static int ThemeVar = 0;
+static const wchar_t* VarNames[4] = { L"Original", L"Inverted", L"Deep", L"Tinted" };
+static Theme Look(int id) {   // cada tema em 4 variações, sempre 60-30-10
+    Theme t = Themes[id];
+    auto hex = [](Color c) { return (DWORD)(c.GetValue() & 0xFFFFFF); };
+    if (ThemeVar == 1) std::swap(t.main, t.second);
+    if (ThemeVar == 2) {
+        Color m = Rgb(t.main);
+        bool dark = m.GetR() * 3 + m.GetG() * 6 + m.GetB() < 1280;
+        t.main = hex(Mix(m, dark ? Color(0, 0, 0) : Color(255, 255, 255), dark ? .45f : .6f));
+    }
+    if (ThemeVar == 3) t.main = hex(Mix(Rgb(t.main), Rgb(t.accent), .18f));
+    return t;
+}
+static void Paint() {
+    const Theme t = Look(ThemeId);
+    Navy = Mix(OldMain, Rgb(t.main), Blend);
+    Cream = Mix(OldSecond, Rgb(t.second), Blend);
+    Coral = Mix(OldAccent, Rgb(t.accent), Blend);
+    Soft = Mix(Navy, Cream, .09f);
+    Muted = Mix(Cream, Navy, .35f);
+}
+static void SetTheme(int id, bool smooth) {
+    OldMain = Navy; OldSecond = Cream; OldAccent = Coral;
+    ThemeId = id; Blend = smooth ? 0.0f : 1.0f;
+    if (!smooth) { const Theme t = Look(id); OldMain = Rgb(t.main); OldSecond = Rgb(t.second); OldAccent = Rgb(t.accent); }
+    Paint();
+}
 
 struct Btn { RectF r; Spring s{ 1, 0, 1, 420, 14 }; };
 enum { PLAY, NOTATION, SAMPLE, SETTINGS, HELP, AUTOHIDE, CLOSE, LINK, BACK, RESTART, LIBRARY,
-    SAVESONG, PREV, NEXT, ADDKEY, RESETKEYS, FEEL0, FEEL1, FEEL2, KEY0, ROW0 = KEY0 + 6, DEL0 = ROW0 + 5, COUNT = DEL0 + 5 };
+    SAVESONG, PREV, NEXT, ADDKEY, RESETKEYS, FEEL0, FEEL1, FEEL2, KEY0, ROW0 = KEY0 + 6, DEL0 = ROW0 + 5,
+    FAV0 = DEL0 + 5, THEME0 = FAV0 + 5, FAVONLY = THEME0 + ThemeCount, IMPORT, EXPORT, THEMES, SEARCH, VAR0, COUNT = VAR0 + 4 };
 static Btn Buttons[COUNT];
 static void SetupButtons() {
-    const RectF fixed[] = { { 24, 560, 160, 46 }, { 316, 560, 220, 46 }, { 246, 110, 140, 28 }, { 396, 24, 140, 34 },
-        { 396, 66, 140, 34 }, { 422, 143, 84, 40 }, { 200, 570, 160, 44 }, { 300, 204, 220, 30 },
-        { 120, 345, 70, 26 }, { 198, 345, 82, 26 }, { 396, 110, 140, 28 }, { 416, 98, 120, 42 },
-        { 24, 514, 90, 34 }, { 446, 514, 90, 34 }, { 44, 374, 170, 40 }, { 230, 374, 130, 40 },
-        { 44, 500, 148, 36 }, { 206, 500, 148, 36 }, { 368, 500, 148, 36 } };
+    const RectF fixed[] = { { 222, 494, 116, 56 }, { 350, 503, 186, 38 }, { 396, 278, 140, 26 }, { 198, 574, 164, 40 },
+        { 372, 574, 164, 40 }, { 422, 108, 84, 40 }, { 200, 570, 160, 44 }, { 300, 204, 220, 30 },
+        { 122, 503, 90, 38 }, { 24, 503, 90, 38 }, { 24, 574, 164, 40 }, { 416, 98, 120, 42 },
+        { 24, 514, 90, 34 }, { 446, 514, 90, 34 }, { 44, 288, 170, 34 }, { 230, 288, 130, 34 },
+        { 44, 374, 148, 36 }, { 206, 374, 148, 36 }, { 368, 374, 148, 36 } };
     for (int i = 0; i < KEY0; i++) Buttons[i].r = fixed[i];
-    for (int i = 0; i < 6; i++) Buttons[KEY0 + i].r = RectF(44 + i * 80.0f, 312, 70, 44);
+    for (int i = 0; i < 6; i++) Buttons[KEY0 + i].r = RectF(44 + i * 80.0f, 240, 70, 40);
     for (int i = 0; i < 5; i++) {
-        Buttons[ROW0 + i].r = RectF(24, 160 + i * 70.0f, 440, 58);
-        Buttons[DEL0 + i].r = RectF(474, 169 + i * 70.0f, 62, 40);
+        Buttons[ROW0 + i].r = RectF(24, 190 + i * 62.0f, 386, 54);
+        Buttons[FAV0 + i].r = RectF(416, 196 + i * 62.0f, 56, 42);
+        Buttons[DEL0 + i].r = RectF(480, 196 + i * 62.0f, 56, 42);
     }
+    for (int i = 0; i < ThemeCount; i++) Buttons[THEME0 + i].r = RectF(24 + (i % 4) * 130.0f, 122 + (i / 4) * 68.0f, 122, 60);
+    for (int i = 0; i < 4; i++) Buttons[VAR0 + i].r = RectF(24 + i * 130.0f, 80, 122, 32);
+    Buttons[SEARCH].r = RectF(24, 146, 110, 34);
+    Buttons[THEMES].r = RectF(350, 472, 170, 40);
+    Buttons[FAVONLY].r = RectF(264, 146, 104, 34);
+    Buttons[IMPORT].r = RectF(376, 146, 76, 34);
+    Buttons[EXPORT].r = RectF(460, 146, 76, 34);
 }
 static int Pressed = -1, Clicked = 0;
 
@@ -401,6 +484,7 @@ static void ReadSheet() {
     int len = GetWindowTextLengthW(hEditSheet);
     DisplayMusic.assign(len, L'\0');
     GetWindowTextW(hEditSheet, &DisplayMusic[0], len + 1);
+    TextVersion++;
 }
 
 static void Round(Graphics& g, RectF r, float rad, Color fill) {
@@ -422,12 +506,16 @@ static Font* Georgia(float size) {
 }
 static void Text(Graphics& g, const std::wstring& t, RectF r, float size, Color c, StringAlignment align = StringAlignmentNear) {
     SolidBrush b(c);
-    StringFormat sf;
-    sf.SetAlignment(align);
-    sf.SetLineAlignment(StringAlignmentCenter);
-    sf.SetFormatFlags(StringFormatFlagsNoWrap);
-    sf.SetTrimming(StringTrimmingEllipsisCharacter);
-    g.DrawString(t.c_str(), -1, Georgia(size), r, &sf, &b);
+    static StringFormat* formats[3] = {};
+    StringFormat*& sf = formats[align];
+    if (!sf) {
+        sf = new StringFormat();
+        sf->SetAlignment(align);
+        sf->SetLineAlignment(StringAlignmentCenter);
+        sf->SetFormatFlags(StringFormatFlagsNoWrap);
+        sf->SetTrimming(StringTrimmingEllipsisCharacter);
+    }
+    g.DrawString(t.c_str(), -1, Georgia(size), r, sf, &b);
 }
 static void Shadow(Graphics& g, RectF r, float rad) {
     for (int i = 3; i > 0; i--)
@@ -453,7 +541,7 @@ static float Enter(int order) {
 
 static RectF Scaled(const Btn& b, float dy) {
     float w = b.r.Width * b.s.x, h = b.r.Height * (2 - b.s.x); // squash & stretch
-    return RectF(b.r.X + (b.r.Width - w) / 2, b.r.Y + dy + (b.r.Height - h) / 2, w, h);
+    return RectF(b.r.X + (b.r.Width - w) / 2, b.r.Y + dy + (b.r.Height - h) / 2 - std::max(0.0f, b.s.x - 1) * 60, w, h);
 }
 
 static void DrawButton(Graphics& g, int id, const std::wstring& label, Color fill, Color text, float dy) {
@@ -483,8 +571,22 @@ static void Card(Graphics& g, float y, float h, float dx, const wchar_t* title, 
 }
 
 // Settings e How to Play: cada peça chega de um lado e se encaixa.
-static const wchar_t* Version = L"1.2.0";
+static const wchar_t* Version = L"1.5.2";
 static bool ShowLog = false;   // novidades: aparece uma vez por versão
+
+// Entrada suave: cresce a partir do centro, passa um pouco do ponto e assenta.
+template <class F> static void Pop(Graphics& g, RectF r, float time, float delay, float dx, F draw) {
+    float p = std::clamp((time - delay) * 3.2f, 0.0f, 1.0f);
+    if (p <= 0) return;
+    float q = p - 1, e = 1 + q * q * (2.4f * q + 1.4f), k = 0.6f + 0.4f * e;
+    GraphicsState st = g.Save();
+    float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+    g.TranslateTransform(cx + dx * (1 - e), cy);
+    g.ScaleTransform(k, k);
+    g.TranslateTransform(-cx, -cy);
+    draw();
+    g.Restore(st);
+}
 
 static void DrawOverlay(Graphics& g) {
     float m = Modal.x;
@@ -496,16 +598,16 @@ static void DrawOverlay(Graphics& g) {
     SolidBrush veil(Navy); g.FillRectangle(&veil, 0, 0, 560, 644);
     Pen ring(Coral, 6); g.DrawPath(&ring, &circle);
     auto in = [&](int order) { return (1 - Elastic(PageT * 1.3f - order * 0.11f)) * 600; };
-    Text(g, Page == 1 ? L"Settings" : Page == 2 ? L"How to Play?" : Page == 3 ? L"Library" : L"What's new", RectF(22 - in(0) * .3f, 26, 510, 46), 32, Cream);
+    Text(g, Page == 1 ? L"Settings" : Page == 2 ? L"How to Play?" : Page == 3 ? L"Library" : Page == 5 ? L"Themes" : Page == 6 ? L"A farewell" : L"What's new", RectF(22 - in(0) * .3f, 26, 510, 46), 32, Cream);
     if (Page == 1) {
-        Card(g, 110, 108, -in(1), L"Auto Hide", L"While you play without touching the window, it slides to the side. Pull the coral arrow to bring it back.");
+        Card(g, 82, 92, -in(1), L"Auto Hide", L"While you play, the window slides to the side. Pull the arrow to bring it back.");
         RectF t = Scaled(Buttons[AUTOHIDE], 0); t.X += in(2);
         Round(g, t, t.Height / 2, AutoHide ? Coral : Muted);
         Round(g, RectF(t.X + 4 + Knob.x * (t.Width - t.Height), t.Y + 4, t.Height - 8, t.Height - 8), (t.Height - 8) / 2, Cream);
         float dx = in(2);
-        Round(g, RectF(24 + dx, 234, 512, 200), 14, Cream);
-        Text(g, L"Play shortcuts", RectF(40 + dx, 242, 400, 24), 18, Coral);
-        Text(g, L"Click a key to remove it. Keep at least one.", RectF(40 + dx, 272, 480, 22), 14, Navy);
+        Round(g, RectF(24 + dx, 182, 512, 150), 14, Cream);
+        Text(g, L"Play shortcuts", RectF(40 + dx, 188, 200, 24), 18, Coral);
+        Text(g, L"Click a key to remove it.", RectF(40 + dx, 213, 480, 22), 14, Navy);
         for (size_t i = 0; i < HotKeys.size(); i++) {
             RectF r = Scaled(Buttons[KEY0 + i], in(3 + (int)i * .5f));
             Round(g, r, 10, Navy);
@@ -513,10 +615,15 @@ static void DrawOverlay(Graphics& g) {
         }
         DrawButton(g, ADDKEY, Capturing ? L"Press a key..." : L"+ Add key", Capturing ? Navy : Coral, Cream, in(4));
         DrawButton(g, RESETKEYS, L"Reset", Muted, Navy, in(4));
-        Round(g, RectF(24 - in(4), 450, 512, 100), 14, Cream);
-        Text(g, L"Human feel", RectF(40 - in(4), 462, 400, 24), 18, Coral);
+        Round(g, RectF(24 - in(4), 340, 512, 80), 14, Cream);
+        Text(g, L"Human feel", RectF(40 - in(4), 345, 400, 24), 18, Coral);
         const wchar_t* names[3] = { L"Tight", L"Natural", L"Loose" };
-        for (int i = 0; i < 3; i++) DrawButton(g, FEEL0 + i, names[i], Feel == i ? Coral : Navy, Cream, in(5));
+        for (int i = 0; i < 3; i++) DrawButton(g, FEEL0 + i, names[i], Feel == i ? Coral : Navy, Cream, in(4));
+        Round(g, RectF(24 + in(5), 428, 512, 130), 14, Cream);
+        Text(g, L"Color theme", RectF(40 + in(5), 436, 300, 24), 18, Coral);
+        Text(g, Themes[ThemeId].name, RectF(40 + in(5), 470, 280, 30), 24, Navy);
+        Text(g, std::to_wstring(ThemeCount * 4) + L" looks: " + Themes[ThemeId].name + L" \u00b7 " + VarNames[ThemeVar], RectF(40 + in(5), 512, 300, 24), 14, Navy);
+        DrawButton(g, THEMES, L"Choose theme", Coral, Cream, in(5));
     } else if (Page == 2) {
         Card(g, 86, 100, -in(1), L"Made for Roblox", L"This app was originally designed to play piano on Roblox. Roblox uses the same structure as virtual pianos, so it also works on websites and other games with the same QWERTY piano mechanic.");
         Card(g, 196, 76, in(2), L"Find sheets", L"Copy a song there and paste it into the Sheet box.");
@@ -525,29 +632,89 @@ static void DrawOverlay(Graphics& g) {
         Text(g, L"vp-sheets.arijan.dev \u2197", link, 15, Cream, StringAlignmentCenter);
         Card(g, 282, 146, -in(3), L"How it works", L"Click Play, then click on your game. Each press of a play shortcut (default - = [ ]) makes the program type the next note or chord of your sheet. Hold to sustain, release to lift. Page Up goes back a little. Keys inside [brackets] play together.");
         Card(g, 438, 112, in(4), L"You keep the rhythm", L"It does not play the song by itself. It types the right keys for you, but the song only sounds perfect if you press your shortcuts in time with the music.");
+    } else if (Page == 6) {   // despedida: aparece toda vez que o app abre
+        Round(g, RectF(24 - in(1), 90, 512, 456), 14, Cream);
+        static StringFormat wrap;
+        const wchar_t* lines[4] = {
+            L"KeyTide by ColorStock's / TintStock's is not officially dead, but its Owner has practically stopped active development and moved on to other things.",
+            L"What began as a small autoplayer for Roblox pianos grew into an app with its own look, a song library, smooth animations and many themes. This is where that journey slows down.",
+            L"From now on, the Owner will only fix bugs if there really is one.",
+            L"Thank you for playing. You kept the rhythm, and KeyTide found the keys." };
+        const float top[4] = { 108, 214, 350, 436 }, height[4] = { 96, 124, 62, 70 };
+        for (int i = 0; i < 4; i++) {   // um parágrafo de cada vez
+            RectF box(44, top[i], 472, height[i]);
+            Pop(g, box, PageT, .15f + i * .18f, 0, [&] {
+                SolidBrush ink(i == 3 ? Coral : Navy);
+                g.DrawString(lines[i], -1, Georgia(17), box, &wrap, &ink);
+            });
+        }
+    } else if (Page == 5) {
+        for (int i = 0; i < 4; i++)
+            Pop(g, Buttons[VAR0 + i].r, PageT, i * .05f, 0, [&] { DrawButton(g, VAR0 + i, VarNames[i], ThemeVar == i ? Coral : Soft, Cream, 0); });
+        for (int i = 0; i < ThemeCount; i++) {   // entram em onda diagonal
+            const Theme th = Look(i);
+            Pop(g, Buttons[THEME0 + i].r, PageT, .05f + (i % 4 + i / 4) * .06f, 0, [&] {
+                RectF r = Scaled(Buttons[THEME0 + i], 0);
+                if (ThemeId == i) Round(g, RectF(r.X - 3, r.Y - 3, r.Width + 6, r.Height + 6), 13, Coral);
+                Round(g, r, 10, Rgb(th.main));
+                Text(g, th.name, RectF(r.X, r.Y + 6, r.Width, 24), 15, Rgb(th.second), StringAlignmentCenter);
+                SolidBrush six(Mix(Rgb(th.main), Rgb(th.second), .12f)), three(Rgb(th.second)), one(Rgb(th.accent));
+                float x = r.X + 12, w = r.Width - 24, y = r.Y + r.Height - 20;
+                g.FillRectangle(&six, x, y, w * .6f, 12.0f);   // amostra 60-30-10
+                g.FillRectangle(&three, x + w * .6f, y, w * .3f, 12.0f);
+                g.FillRectangle(&one, x + w * .9f, y, w * .1f, 12.0f);
+            });
+        }
     } else if (Page == 4) {
-        Text(g, L"Version 1.2.0, compared with 1.0.0", RectF(24 - in(1), 78, 500, 24), 15, Muted);
-        Card(g, 112, 108, -in(1), L"Your music", L"Sheet library to save, load and delete songs. Invalid characters are now removed from sheets automatically.");
-        Card(g, 230, 108, in(2), L"Your controls", L"Choose or remove play shortcuts. New Back and Restart buttons, Page Up to go back and a clickable progress bar.");
-        Card(g, 348, 108, -in(3), L"More human", L"Reaction time, rolled chords, two-hand offsets and a Human feel setting: Tight, Natural or Loose.");
-        Card(g, 466, 90, in(4), L"New look", L"Circular page reveals, wave title, card flips, floating notes and a coral tide.");
+        Text(g, L"Version 1.5.2 (Final)", RectF(24 - in(1), 78, 500, 24), 15, Muted);
+        Card(g, 112, 108, -in(1), L"96 looks", L"24 color themes, each in Original, Inverted, Deep and Tinted.");
+        Card(g, 230, 108, in(2), L"Animated search", L"The magnifier in the Library opens into a search field.");
     } else {
         Round(g, RectF(24 - in(1), 98, 380, 42), 12, Cream);
         DrawButton(g, SAVESONG, L"Save", Coral, Cream, -in(1));
-        if (Songs.empty()) Text(g, L"Type a name above and save the current sheet.", RectF(24, 180, 512, 40), 15, Muted, StringAlignmentCenter);
-        for (int i = 0; i < 5 && SongPage * 5 + i < (int)Songs.size(); i++) {
-            float e = Elastic(PageT * 1.5f - i * .12f);   // as linhas viram como cartas
-            RectF r = Scaled(Buttons[ROW0 + i], 0);
-            r.Y += r.Height * (1 - e) / 2; r.Height *= e;
-            if (e < .05f) continue;
-            Round(g, r, std::min(12.0f, r.Height / 2), Soft);
-            Text(g, Songs[SongPage * 5 + i].first, RectF(r.X + 16, r.Y, r.Width - 24, r.Height), 18, Cream);
-            DrawButton(g, DEL0 + i, Confirm == i ? L"Sure?" : L"\u00d7", Confirm == i ? Coral : Soft, Cream, 0);
+        const float open = std::clamp(SearchOpen.x, 0.0f, 1.0f);
+        RectF search(24, 146, 110 + 122 * SearchOpen.x, 34);
+        Pop(g, search, PageT, .10f, -60, [&] {
+            if (open > .02f) Round(g, RectF(search.X - 2 * open, search.Y - 2 * open, search.Width + 4 * open, search.Height + 4 * open), 17 + 2 * open, Fade(Coral, (int)(255 * open)));
+            Round(g, search, 17, Cream);
+            // lupa: gira e muda de cor enquanto o campo se abre
+            GraphicsState st = g.Save();
+            g.TranslateTransform(search.X + 19, search.Y + 16);
+            g.RotateTransform(-90 * SearchOpen.x);
+            float k = Buttons[SEARCH].s.x + (Buttons[SEARCH].s.x - 1) * 1.5f;
+            g.ScaleTransform(k, k);
+            Pen lens(Mix(Navy, Coral, open), 2.5f);
+            lens.SetStartCap(LineCapRound); lens.SetEndCap(LineCapRound);
+            g.DrawEllipse(&lens, -7.0f, -7.0f, 11.0f, 11.0f);
+            g.DrawLine(&lens, 3.0f, 3.0f, 8.0f, 8.0f);
+            g.Restore(st);
+            if (open < .9f) Text(g, L"Search", RectF(search.X + 36 + 20 * open, search.Y, 80, search.Height), 15, Fade(Navy, (int)(255 * (1 - open / .9f))));
+        });
+        Pop(g, Buttons[FAVONLY].r, PageT, .16f, 40, [&] { DrawButton(g, FAVONLY, L"\u2605 Favorites", FavOnly ? Coral : Soft, Cream, 0); });
+        Pop(g, Buttons[IMPORT].r, PageT, .22f, 40, [&] { DrawButton(g, IMPORT, L"Import", Soft, Cream, 0); });
+        Pop(g, Buttons[EXPORT].r, PageT, .28f, 40, [&] { DrawButton(g, EXPORT, L"Export", Soft, Cream, 0); });
+        if (View.empty()) Pop(g, RectF(24, 210, 512, 40), RowsT, .2f, 0, [&] {
+            Text(g, Songs.empty() ? L"Type a name above and save the current sheet." : L"No songs match.", RectF(24, 210, 512, 40), 15, Muted, StringAlignmentCenter); });
+        for (int i = 0; i < 5 && SongPage * 5 + i < (int)View.size(); i++) {
+            const std::wstring& name = Songs[View[SongPage * 5 + i]].first;
+            const bool fav = Favs.count(name) != 0;
+            const float dy = RowShift[i].x, delay = .18f + i * .06f;
+            RectF row(24, 190 + i * 62.0f + dy, 512, 54);
+            // nome, estrela e x entram juntos com a linha; os botões dão um "pop" logo depois
+            Pop(g, row, RowsT, delay, i % 2 ? 90.0f : -90.0f, [&] {
+                RectF r = Scaled(Buttons[ROW0 + i], dy);
+                Round(g, r, 12, Soft);
+                Text(g, name, RectF(r.X + 16, r.Y, r.Width - 24, r.Height), 18, name == CurrentSong ? Coral : Cream);
+                RectF f = Buttons[FAV0 + i].r; f.Y += dy;
+                Pop(g, f, RowsT, delay + .10f, 0, [&] { DrawButton(g, FAV0 + i, fav ? L"\u2605" : L"\u2606", Soft, fav ? Coral : Cream, dy); });
+                RectF d = Buttons[DEL0 + i].r; d.Y += dy;
+                Pop(g, d, RowsT, delay + .14f, 0, [&] { DrawButton(g, DEL0 + i, Confirm == i ? L"Sure?" : L"\u00d7", Confirm == i ? Coral : Soft, Cream, dy); });
+            });
         }
-        if (SongPage > 0) DrawButton(g, PREV, L"Previous", Soft, Cream, 0);
-        if ((SongPage + 1) * 5 < (int)Songs.size()) DrawButton(g, NEXT, L"Next", Soft, Cream, 0);
+        if (SongPage > 0) Pop(g, Buttons[PREV].r, RowsT, .3f, -40, [&] { DrawButton(g, PREV, L"Previous", Soft, Cream, 0); });
+        if ((SongPage + 1) * 5 < (int)View.size()) Pop(g, Buttons[NEXT].r, RowsT, .3f, 40, [&] { DrawButton(g, NEXT, L"Next", Soft, Cream, 0); });
     }
-    DrawButton(g, CLOSE, L"Done", Coral, Cream, in(5));
+    DrawButton(g, CLOSE, Page == 5 ? L"Back" : Page == 6 ? L"OK" : L"Done", Coral, Cream, in(5));
     g.Restore(state);
 }
 
@@ -557,91 +724,133 @@ static std::wstring Hint() {
     return s + L"  to play. Release to lift.";
 }
 
+struct Chip { std::wstring text; float w; };
+// Só recalcula quando a posição, a partitura ou a notação mudam.
+static const std::vector<Chip>& UpNext(Graphics& g) {
+    static std::vector<Chip> chips;
+    static size_t pos = SIZE_MAX; static unsigned ver = 0; static bool notes = false;
+    if (pos != CurrentPos || ver != TextVersion || notes != RealNotes) {
+        pos = CurrentPos; ver = TextVersion; notes = RealNotes;
+        chips.clear();
+        while (chips.size() < 8 && CurrentPos < DisplayMusic.size()) {
+            std::wstring k = GetNextKeys(DisplayMusic);
+            if (k.empty()) break;
+            k = Show(k);
+            RectF box; g.MeasureString(k.c_str(), -1, Georgia(18), PointF(0, 0), &box);
+            chips.push_back({ k, std::max(46.0f, box.Width + 20) });
+        }
+        CurrentPos = pos;
+    }
+    return chips;
+}
+
 static void Draw(Graphics& g) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.Clear(Navy);
-    LinearGradientBrush glow(PointF(0, 0), PointF(0, 260), Color(255, 30, 46, 82), Navy);
-    g.FillRectangle(&glow, 0, 0, 560, 259);
+    if (!(Page && Modal.x > 0.995f)) {   // tela principal coberta: pula
+    // fundo em degradê: desenhado uma vez, depois só copiado
+    static Bitmap* sky = nullptr;
+    static DWORD skyColor = 0;
+    if (!sky || skyColor != Navy.GetValue()) {
+        skyColor = Navy.GetValue();
+        delete sky;
+        sky = new Bitmap((int)(560 * Scale), (int)(260 * Scale), PixelFormat32bppPARGB);
+        Graphics bg(sky); bg.ScaleTransform(Scale, Scale);
+        LinearGradientBrush glow(PointF(0, 0), PointF(0, 260), Mix(Navy, Cream, .08f), Navy);
+        bg.FillRectangle(&glow, 0, 0, 560, 259);
+    }
+    GraphicsState raw = g.Save(); g.ResetTransform(); g.DrawImage(sky, 0, 0, sky->GetWidth(), sky->GetHeight()); g.Restore(raw);
 
     for (int layer = 0; layer < 2; layer++) {   // maré coral que sobe com a sequência
         PointF p[31]; float level = 644 - 12 - Tide.x;
         for (int i = 0; i < 30; i++) p[i] = PointF(i * 560.0f / 29, level + layer * 9 + sinf(i * .45f + Phase * (layer ? -1.3f : 1)) * (4 + 9 * Energy));
         GraphicsPath wave; wave.AddCurve(p, 30); wave.AddLine(560.0f, 644.0f, 0.0f, 644.0f); wave.CloseFigure();
-        SolidBrush b(Color(layer ? 40 : 28, 255, 92, 77)); g.FillPath(&b, &wave);
+        SolidBrush b(Fade(Coral, layer ? 40 : 28)); g.FillPath(&b, &wave);
     }
 
+    // topo: nome à esquerda, placar à direita
     float y = Enter(0);
     float tx = 20;
     for (int i = 0; i < 7; i++) {   // letras caem uma a uma e fazem onda ao tocar
         wchar_t c[2] = { L"KeyTide"[i], 0 };
         float drop = (1 - Elastic(Intro * 1.4f - i * .1f)) * -70;
-        Text(g, c, RectF(tx, 24 + drop + sinf(Phase * 2 - i * .8f) * 4 * Energy, 44, 46), 32, Cream);
-        RectF box; g.MeasureString(c, -1, Georgia(32), PointF(0, 0), StringFormat::GenericTypographic(), &box);
-        tx += box.Width + 1;
+        Text(g, c, RectF(tx, 16 + drop + sinf(Phase * 2 - i * .8f) * 4 * Energy, 44, 46), 32, Cream);
+        static float width[7] = {};
+        if (width[i] == 0) { RectF box; g.MeasureString(c, -1, Georgia(32), PointF(0, 0), StringFormat::GenericTypographic(), &box); width[i] = box.Width + 1; }
+        tx += width[i];
     }
-    Text(g, L"Piano Autoplayer", RectF(160, 31 - y, 220, 34), 18, Coral);
-    Text(g, Hint(), RectF(22, 74 - y, 510, 22), 14, Muted);
-    DrawButton(g, SETTINGS, L"Settings", Coral, Cream, -y);
-    DrawButton(g, HELP, L"How to Play?", Coral, Cream, -y);
+    Text(g, std::wstring(Version) + L" (Final)", RectF(tx + 8, 34 - y, 104, 22), 13, Coral);
+    Text(g, L"Level " + std::to_wstring(1 + Total / 100) + L"     Streak " + std::to_wstring(Combo) + L"     Best " + std::to_wstring(Best), RectF(236, 26 - y, 300, 26), Combo > 9 ? 16.0f : 14.0f, Combo > 9 ? Coral : Muted, StringAlignmentFar);
+    Text(g, Hint(), RectF(22, 60 - y, 514, 22), 14, Muted);
 
+    // palco: o que está tocando agora
     y = Enter(1);
-    Text(g, L"Sheet", RectF(22, 108 + y, 200, 26), 18, Cream);
-    Shadow(g, RectF(24, 140 + y, 512, 190), 14);
-    Round(g, RectF(24, 140 + y, 512, 190), 14, Cream);
+    RectF stage(24, 90 + y, 512, 102);
+    Shadow(g, stage, 18);
+    Round(g, stage, 18, Soft);
+    Text(g, L"Now playing", RectF(40, 98 + y, 200, 22), 14, Muted);
+    std::wstring now = Show(CurrentPressedPreview);
+    float e = 1 - powf(1 - Fly, 3);
+    Text(g, now.empty() ? L"\u2014" : now, RectF(24 + 16 * e, 226 - 100 * e + y, 60 + 420 * e, 56), 18 + 22 * e,
+        CurrentNotes.empty() ? Cream : Coral, StringAlignmentCenter);
 
     y = Enter(2);
+    Text(g, L"Up next", RectF(22, 198 + y, 200, 24), 16, Cream);
     if (!DisplayMusic.empty())
-        Text(g, std::to_wstring((int)(std::clamp(Progress.x, 0.0f, 1.0f) * 100 + .5f)) + L"% played", RectF(336, 344 + y, 200, 26), 14, Muted, StringAlignmentFar);
-    Text(g, L"Up next", RectF(22, 344 + y, 200, 26), 18, Cream);
-    size_t saved = CurrentPos;
+        Text(g, std::to_wstring((int)(std::clamp(Progress.x, 0.0f, 1.0f) * 100 + .5f)) + L"% played", RectF(336, 198 + y, 200, 24), 14, Muted, StringAlignmentFar);
     float x = 24 + Slide.x;
     int count = 0;
-    while (count < 8 && CurrentPos < DisplayMusic.size()) {
-        std::wstring k = GetNextKeys(DisplayMusic);
-        if (k.empty()) break;
-        k = Show(k);
-        RectF box; g.MeasureString(k.c_str(), -1, Georgia(18), PointF(0, 0), &box);
-        float w = std::max(46.0f, box.Width + 20);
-        if (x + w > 540 && count > 0) break;
-        w = std::min(w, 512.0f);
-        float grow = count == 0 ? Glow * 4 : 0;
-        Round(g, RectF(x - grow, 378 + y - grow, w + grow * 2, 46 + grow * 2), 12, count == 0 ? Coral : Soft);
-        Text(g, k, RectF(x, 378 + y, w, 46), 18, Cream, StringAlignmentCenter);
+    for (const Chip& c : UpNext(g)) {
+        if (x + c.w > 540 && count > 0) break;
+        float w = std::min(c.w, 512.0f), grow = count == 0 ? Glow * 4 : 0;
+        Round(g, RectF(x - grow, 226 + y - grow, w + grow * 2, 42 + grow * 2), 12, count == 0 ? Coral : Soft);
+        Text(g, c.text, RectF(x, 226 + y, w, 42), 18, Cream, StringAlignmentCenter);
         x += w + 8; count++;
     }
-    CurrentPos = saved;
     if (!count)
-        Text(g, DisplayMusic.empty() ? L"Paste a sheet above, then press Play." : L"End of song. The next hit starts over.", RectF(22, 378 + y, 514, 46), 15, Muted);
+        Text(g, DisplayMusic.empty() ? L"Paste a sheet below, then press Play." : L"End of song. The next hit starts over.", RectF(22, 226 + y, 514, 42), 15, Muted);
 
-    DrawButton(g, LIBRARY, L"Library", Coral, Cream, Enter(1));
-    DrawButton(g, BACK, L"Back", Soft, Cream, y);
-    DrawButton(g, RESTART, L"Restart", Soft, Cream, y);
     y = Enter(3);
-    Text(g, L"Level " + std::to_wstring(1 + Total / 100) + L"     Streak " + std::to_wstring(Combo) + L"     Best " + std::to_wstring(Best), RectF(236, 446 + y, 300, 26), Combo > 9 ? 16.0f : 14.0f, Combo > 9 ? Coral : Muted, StringAlignmentFar);
-    Text(g, L"Now playing", RectF(22, 446 + y, 200, 26), 18, Cream);
-    std::wstring now = Show(CurrentPressedPreview);
-    Text(g, now.empty() ? L"\u2014" : now, RectF(22, 478 + y - Glow * 5, 514, 52), 34, CurrentNotes.empty() ? Muted : Coral);
+    Text(g, L"Sheet", RectF(22, 278 + y, 200, 26), 18, Cream);
+    Shadow(g, RectF(24, 308 + y, 512, 156), 14);
+    Round(g, RectF(24, 308 + y, 512, 156), 14, Cream);
+    if (DisplayMusic.empty()) DrawButton(g, SAMPLE, L"Try a sample", Coral, Cream, y);
 
-    if (DisplayMusic.empty()) DrawButton(g, SAMPLE, L"Try a sample", Coral, Cream, Enter(1));
+    // barra de progresso com bolinha
     y = Enter(4);
-    Shadow(g, Scaled(Buttons[PLAY], y), 23);
-    if (!isPlaying && !DisplayMusic.empty() && NowMs() - LastTouch < 8000) {
+    Round(g, RectF(24, 477 + y, 512, 6), 3, Soft);
+    float pw = std::clamp(Progress.x, 0.0f, 1.0f) * 512;
+    if (pw > 6) Round(g, RectF(24, 477 + y, pw, 6), 3, Coral);
+    if (!DisplayMusic.empty()) Round(g, RectF(18 + pw - Glow * 3, 474 + y - Glow * 3, 12 + Glow * 6, 12 + Glow * 6), 6 + Glow * 3, Cream);
+
+    // controles: Restart, Back, Play no centro e notação
+    DrawButton(g, RESTART, L"Restart", Soft, Cream, y);
+    DrawButton(g, BACK, L"Back", Soft, Cream, y);
+    Shadow(g, Scaled(Buttons[PLAY], y), 28);
+    bool invite = !isPlaying && !DisplayMusic.empty() && NowMs() - LastTouch < 4000;
+    if (invite || (isPlaying && Energy > 0)) {
         float t = (float)fmod(NowMs() / 1400.0, 1.0);
         RectF r = Buttons[PLAY].r; r.Inflate(12 * t, 12 * t); r.Y += y;
-        Round(g, r, r.Height / 2, Color((BYTE)(90 * (1 - t)), 255, 92, 77));
+        Round(g, r, r.Height / 2, Fade(Coral, (int)(90 * (1 - t) * (invite ? 1 : Energy))));
     }
     DrawButton(g, PLAY, isPlaying ? L"Stop" : L"Play", isPlaying ? Cream : Coral, isPlaying ? Navy : Cream, y);
     RectF seg = Scaled(Buttons[NOTATION], y);
     Round(g, seg, seg.Height / 2, Soft);
     float half = seg.Width / 2;
     Round(g, RectF(seg.X + 4 + Thumb.x * (half - 4), seg.Y + 4, half - 4, seg.Height - 8), (seg.Height - 8) / 2, Cream);
-    Text(g, L"Keyboard", RectF(seg.X, seg.Y, half, seg.Height), 15, RealNotes ? Cream : Navy, StringAlignmentCenter);
-    Text(g, L"Piano (C4)", RectF(seg.X + half, seg.Y, half, seg.Height), 15, RealNotes ? Navy : Cream, StringAlignmentCenter);
-    Round(g, RectF(24, 624 + y, 512, 6), 3, Soft);
-    float pw = std::clamp(Progress.x, 0.0f, 1.0f) * 512;
-    if (pw > 6) Round(g, RectF(24, 624 + y, pw, 6), 3, Coral);
+    Text(g, L"Keys", RectF(seg.X, seg.Y, half, seg.Height), 15, RealNotes ? Cream : Navy, StringAlignmentCenter);
+    Text(g, L"Piano", RectF(seg.X + half, seg.Y, half, seg.Height), 15, RealNotes ? Navy : Cream, StringAlignmentCenter);
 
+    // menu de baixo
+    y = Enter(5);
+    DrawButton(g, LIBRARY, L"Library", Soft, Cream, y);
+    DrawButton(g, SETTINGS, L"Settings", Soft, Cream, y);
+    DrawButton(g, HELP, L"How to Play?", Soft, Cream, y);
+    float stretch = std::min(60.0f, fabsf(Glide.v) * .05f);   // estica enquanto desliza
+    Round(g, RectF(Glide.x + 62 - stretch / 2, 624 + y, 40 + stretch, 5), 2.5f, Coral);
+
+    }
     DrawOverlay(g);
     if (Toast > 0) {
         RectF t(130, -40 + 48 * std::min(Elastic((3 - Toast) * 1.6f), Toast * 4), 300, 34);
@@ -650,8 +859,8 @@ static void Draw(Graphics& g) {
     }
     for (const Particle& p : Particles) {
         BYTE a = (BYTE)(255 * std::clamp(p.life, 0.0f, 1.0f));
-        SolidBrush b(p.tone ? Color(a, 244, 237, 224) : Color(a, 255, 92, 77));
-        if (p.tone == 2) { Text(g, L"\u266a", RectF(p.x - 20 + sinf(p.life * 9) * 8, p.y - 20, 40, 40), 28, Color(a, 255, 92, 77), StringAlignmentCenter); continue; }
+        SolidBrush b(Fade(p.tone ? Cream : Coral, a));
+        if (p.tone == 2) { Text(g, L"\u266a", RectF(p.x - 20 + sinf(p.life * 9) * 8, p.y - 20, 40, 40), 28, Fade(Coral, a), StringAlignmentCenter); continue; }
         float r = 1 + 2.5f * std::min(p.life, 1.0f);
         g.FillEllipse(&b, p.x - r, p.y - r, r * 2, r * 2);
     }
@@ -688,6 +897,9 @@ static void Docking(HWND hwnd, float dt) {
     int w = r.right - r.left, h = r.bottom - r.top;
     if (Dockstate == 2) {
         TabIn.step(dt); Pull.step(dt);
+        static float shownX = -1, shownW = -1;
+        if (IsWindowVisible(hTab) && fabsf(shownX - TabIn.x) < 0.002f && fabsf(shownW - Pull.x) < 0.5f) return;
+        shownX = TabIn.x; shownW = Pull.x;
         int tw = (int)(30 * Scale), th = (int)(96 * Scale);
         int stretch = std::max(0, (int)Pull.x);   // a aba estica enquanto é puxada
         SetWindowPos(hTab, HWND_TOPMOST, work.right - (int)(tw * TabIn.x) - stretch, Home.y + (int)(200 * Scale), tw + stretch, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -714,6 +926,7 @@ static void Docking(HWND hwnd, float dt) {
 LRESULT CALLBACK TabProc(HWND tab, UINT msg, WPARAM wParam, LPARAM lParam) {
     static bool drag = false;
     static POINT start;
+    if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) Animating = true;
     switch (msg) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_LBUTTONDOWN: drag = true; GetCursorPos(&start); SetCapture(tab); break;
@@ -743,17 +956,19 @@ LRESULT CALLBACK TabProc(HWND tab, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 static void Frame(HWND hwnd) {
-    static double last = NowMs(), born = last;
+    static double born = NowMs();
+    if (FrameLast == 0) FrameLast = born;
     double now = NowMs();
-    static double period = 0;
-    if (period == 0) {
+    static bool measured = false;
+    if (!measured) {
+        measured = true;
         HDC dc = GetDC(NULL);
-        period = 1000.0 / std::clamp(GetDeviceCaps(dc, VREFRESH), 60, 144);
+        FramePeriod = 1000.0 / std::clamp(GetDeviceCaps(dc, VREFRESH), 60, 144);
         ReleaseDC(NULL, dc);
     }
-    if (now - last < period - 0.7) return;
-    float dt = (float)std::min((now - last) / 1000.0, 0.033);
-    last = now;
+    if (now - FrameLast < FramePeriod - 0.7) return;
+    float dt = (float)std::min((now - FrameLast) / 1000.0, 0.033);
+    FrameLast = now;
 
     // Auto Hide: tocando há um tempo e sem mexer na janela.
     if (AutoHide && isPlaying && Dockstate == 0 && Page == 0 && !IsIconic(hwnd) && Combo >= 5
@@ -761,18 +976,37 @@ static void Frame(HWND hwnd) {
     Docking(hwnd, dt);
 
     Intro = (float)std::min((now - born) / 1400.0, 1.6);
-    Modal.step(dt); PageT += dt;
+    Modal.step(dt); PageT += dt; RowsT += dt;
+    for (Spring& r : RowShift) r.step(dt);
     if (Modal.to == 0 && Modal.x < 0.02f) { Page = 0; Modal.x = Modal.v = 0; Dirty |= IsWindowVisible(hEditSheet) == FALSE; }
+    static bool farewell = true;
+    if (farewell && Intro > 1.0f && Page == 0) {
+        farewell = false; Page = 6; PageT = 0; Modal.to = 1;
+        RippleX = 280; RippleY = 322; LastTouch = now;
+    }
     if (ShowLog && Intro > 1.0f && Page == 0) {
         ShowLog = false; Page = 4; PageT = 0; Modal.to = 1;
         RippleX = 280; RippleY = 322; LastTouch = now;
     }
     bool edit = Intro > 0.9f && Page == 0;
-    ShowWindow(hEditName, Page == 3 && Modal.to > 0 && PageT > 0.8f ? SW_SHOWNA : SW_HIDE);
+    bool nameBox = Page == 3 && Modal.to > 0 && PageT > 0.8f;
+    if (nameBox != (IsWindowVisible(hEditName) != 0)) {
+        ShowWindow(hEditName, nameBox ? SW_SHOWNA : SW_HIDE);
+    }
+    const bool searchBox = nameBox && SearchOpen.to > .5f && SearchOpen.x > .92f;
+    if (searchBox != (IsWindowVisible(hEditSearch) != 0)) {
+        ShowWindow(hEditSearch, searchBox ? SW_SHOWNA : SW_HIDE);
+        if (searchBox) SetFocus(hEditSearch);
+    }
+    SearchOpen.step(dt);
+    if (Blend < 1) {
+        Blend = std::min(1.0f, Blend + dt * 3); Paint();
+        for (HWND box : { hEditSheet, hEditName, hEditSearch }) InvalidateRect(box, NULL, TRUE);
+    }
     Energy = std::max(0.0f, Energy - dt * .45f);
     Phase += dt * 5 * Energy;
     Tide.to = Energy > 0 ? std::min(Combo, 50) * 1.3f : 0; Tide.step(dt);
-    ShowWindow(hEditSheet, edit ? SW_SHOWNA : SW_HIDE);
+    if (edit != (IsWindowVisible(hEditSheet) != 0)) ShowWindow(hEditSheet, edit ? SW_SHOWNA : SW_HIDE);
 
     Progress.to = DisplayMusic.empty() ? 0 : (float)CurrentPos / DisplayMusic.size();
     Thumb.to = RealNotes ? 1.0f : 0.0f;
@@ -781,14 +1015,19 @@ static void Frame(HWND hwnd) {
     for (Btn& b : Buttons) b.s.step(dt);
     Ripple = std::min(1.0f, Ripple + dt * 1.8f);
     Glow *= powf(0.02f, dt);
+    if (Glow < 0.01f) Glow = 0;
+    Fly = std::min(1.0f, Fly + dt * 3.5f);
+    Glide.step(dt);
     for (Particle& p : Particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt; p.life -= dt * 1.8f; }
+    if (Particles.size() > 220) Particles.erase(Particles.begin(), Particles.end() - 220);
     Particles.erase(std::remove_if(Particles.begin(), Particles.end(), [](const Particle& p) { return p.life <= 0; }), Particles.end());
     Toast = std::max(0.0f, Toast - dt);
 
     bool active = Energy > 0 || Moving(Tide) || Intro < 1.6f || !Particles.empty() || Ripple < 1 || Glow > 0.01f || Toast > 0 || (Page && PageT < 1.6f)
-        || Moving(Slide) || Moving(Progress) || Moving(Thumb) || Moving(Knob) || Moving(Modal);
+        || Moving(Slide) || Moving(Progress) || Moving(Thumb) || Moving(Knob) || Moving(Modal) || Moving(Glide) || Fly < 1 || Moving(SearchOpen) || Blend < 1 || (Page == 3 && RowsT < 1.0f);
+    for (const Spring& r : RowShift) active |= Moving(r);
     for (const Btn& b : Buttons) active |= Moving(b.s);
-    active |= !isPlaying && !DisplayMusic.empty() && now - LastTouch < 8100;
+    active |= !isPlaying && !DisplayMusic.empty() && now - LastTouch < 4100;
     Animating = active || Dockstate == 1 || Dockstate == 3 || (Dockstate == 2 && (Moving(TabIn) || Moving(Pull)));
     static bool was = true;
     if (Dockstate != 2 && !IsIconic(hwnd) && (active || was || Dirty)) { InvalidateRect(hwnd, NULL, FALSE); Dirty = false; }
@@ -798,14 +1037,19 @@ static void Frame(HWND hwnd) {
 static bool Usable(int id) {
     int open = Modal.to > 0 ? Page : 0, song = SongPage * 5;
     if (id == CLOSE) return open != 0;
+    if (id >= VAR0) return open == 5;
+    if (id == THEMES) return open == 1;
+    if (id >= THEME0 && id < FAVONLY) return open == 5;
+    if (id >= FAVONLY) return open == 3;
+    if (id >= FAV0 && id < THEME0) return open == 3 && song + id - FAV0 < (int)View.size();
     if (id == AUTOHIDE || id == RESETKEYS || (id >= FEEL0 && id <= FEEL2)) return open == 1;
     if (id == ADDKEY) return open == 1 && HotKeys.size() < 6;
     if (id >= KEY0 && id < ROW0) return open == 1 && HotKeys.size() > 1 && id - KEY0 < (int)HotKeys.size();
     if (id == LINK) return open == 2;
     if (id == SAVESONG) return open == 3;
     if (id == PREV) return open == 3 && SongPage > 0;
-    if (id == NEXT) return open == 3 && song + 5 < (int)Songs.size();
-    if (id >= ROW0) return open == 3 && song + (id - ROW0) % 5 < (int)Songs.size();
+    if (id == NEXT) return open == 3 && song + 5 < (int)View.size();
+    if (id >= ROW0) return open == 3 && song + (id - ROW0) % 5 < (int)View.size();
     if (id == SAMPLE && !DisplayMusic.empty()) return false;
     return open == 0 && Page == 0;
 }
@@ -815,42 +1059,119 @@ static int Hit(PointF m) {
 }
 
 static const wchar_t* LibKey = L"Software\\KeyTide\\Library";
-static void LoadSongs() {
-    Songs.clear();
-    HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, LibKey, 0, KEY_READ, &key)) return;
-    for (DWORD i = 0;; i++) {
-        wchar_t name[256]; DWORD len = 256, bytes = 0;
-        if (RegEnumValueW(key, i, name, &len, NULL, NULL, NULL, &bytes)) break;
-        std::wstring text(bytes / sizeof(wchar_t) + 1, L'\0');
-        DWORD n = (DWORD)(text.size() * sizeof(wchar_t));
-        if (!RegGetValueW(key, NULL, name, RRF_RT_REG_SZ, NULL, &text[0], &n)) Songs.push_back({ name, text.c_str() });
-    }
-    RegCloseKey(key);
+static const wchar_t* FavKey = L"Software\\KeyTide\\Favorites";
+static const wchar_t* PosKey = L"Software\\KeyTide\\Positions";
+static std::wstring Lower(std::wstring t) { for (auto& c : t) c = towlower(c); return t; }
+static void Filter() {
+    View.clear();
+    wchar_t q[80] = L"";
+    if (hEditSearch) GetWindowTextW(hEditSearch, q, 80);
+    const std::wstring query = Lower(q);
+    for (int i = 0; i < (int)Songs.size(); i++)
+        if ((!FavOnly || Favs.count(Songs[i].first)) && Lower(Songs[i].first).find(query) != std::wstring::npos) View.push_back(i);
+    std::stable_partition(View.begin(), View.end(), [](int i) { return Favs.count(Songs[i].first) != 0; });
+    SongPage = 0; Confirm = -1;
 }
-static void UseSheet(const std::wstring& text) {
+static void LoadSongs() {
+    Songs.clear(); Favs.clear();
+    HKEY key;
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, LibKey, 0, KEY_READ, &key)) {
+        for (DWORD i = 0;; i++) {
+            wchar_t name[256]; DWORD len = 256, bytes = 0;
+            if (RegEnumValueW(key, i, name, &len, NULL, NULL, NULL, &bytes)) break;
+            std::wstring text(bytes / sizeof(wchar_t) + 1, L'\0');
+            DWORD n = (DWORD)(text.size() * sizeof(wchar_t));
+            if (!RegGetValueW(key, NULL, name, RRF_RT_REG_SZ, NULL, &text[0], &n)) Songs.push_back({ name, text.c_str() });
+            if (!RegGetValueW(HKEY_CURRENT_USER, FavKey, name, RRF_RT_REG_DWORD, NULL, NULL, NULL)) Favs.insert(name);
+        }
+        RegCloseKey(key);
+    }
+    Filter();
+}
+static void StorePos() {
+    if (CurrentSong.empty()) return;
+    DWORD pos = DisplayMusic.find_first_not_of(L" \r\n\t/^", CurrentPos) == std::wstring::npos ? 0 : (DWORD)CurrentPos;
+    RegSetKeyValueW(HKEY_CURRENT_USER, PosKey, CurrentSong.c_str(), REG_DWORD, &pos, sizeof(pos));
+}
+static void UseSong(const std::wstring& name, const std::wstring& text) {
+    StorePos();
     SetWindowTextW(hEditSheet, Clean(text).c_str());
-    CurrentPos = 0; History.clear(); ReadSheet();
+    History.clear(); ReadSheet();
+    CurrentSong = name;
+    DWORD pos = 0, n = sizeof(pos);
+    RegGetValueW(HKEY_CURRENT_USER, PosKey, name.c_str(), RRF_RT_REG_DWORD, NULL, &pos, &n);
+    CurrentPos = pos < DisplayMusic.size() ? pos : 0;
+}
+static bool Store(const std::wstring& title, const std::wstring& text) {
+    return !RegSetKeyValueW(HKEY_CURRENT_USER, LibKey, title.c_str(), REG_SZ, text.c_str(), (DWORD)((text.size() + 1) * sizeof(wchar_t)));
 }
 static void SaveSong() {
     ReadSheet();
     if (DisplayMusic.empty()) { ToastText = L"Paste a sheet first"; Toast = 3; return; }
     wchar_t name[80] = L"";
     GetWindowTextW(hEditName, name, 80);
-    std::wstring title = *name ? name : L"Song " + std::to_wstring(Songs.size() + 1);
-    bool ok = !RegSetKeyValueW(HKEY_CURRENT_USER, LibKey, title.c_str(), REG_SZ, DisplayMusic.c_str(), (DWORD)((DisplayMusic.size() + 1) * sizeof(wchar_t)));
+    std::wstring title = *name ? name : !CurrentSong.empty() ? CurrentSong : L"Song " + std::to_wstring(Songs.size() + 1);
+    bool ok = Store(title, DisplayMusic);
+    if (ok) { CurrentSong = title; StorePos(); }
     ToastText = ok ? L"Saved to your library" : L"Could not save"; Toast = 3;
     SetWindowTextW(hEditName, L"");
     LoadSongs();
+}
+static void TextFile(bool save) {
+    wchar_t path[MAX_PATH] = L"";
+    OPENFILENAMEW o = { sizeof(o) };
+    o.hwndOwner = GetParent(hEditSheet);
+    o.lpstrFilter = L"Text files (*.txt)\0*.txt\0";
+    o.lpstrFile = path; o.nMaxFile = MAX_PATH; o.lpstrDefExt = L"txt";
+    o.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    if (!(save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o))) return;
+    HANDLE f = CreateFileW(path, save ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, save ? CREATE_ALWAYS : OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { ToastText = L"Could not open the file"; Toast = 3; return; }
+    DWORD done = 0;
+    if (save) {   // grava em UTF-8
+        ReadSheet();
+        std::string out(DisplayMusic.size() * 3 + 1, 0);
+        int n = WideCharToMultiByte(CP_UTF8, 0, DisplayMusic.c_str(), (int)DisplayMusic.size(), &out[0], (int)out.size(), NULL, NULL);
+        bool ok = WriteFile(f, out.data(), n, &done, NULL) && done == (DWORD)n;
+        ToastText = ok ? L"Sheet exported" : L"Could not export"; Toast = 3;
+    } else {
+        std::string in(400000, 0);
+        ReadFile(f, &in[0], (DWORD)in.size(), &done, NULL);
+        in.resize(done);
+        if (in.compare(0, 3, "\xEF\xBB\xBF") == 0) in.erase(0, 3);
+        std::wstring text(in.size(), 0);
+        text.resize(MultiByteToWideChar(CP_UTF8, 0, in.data(), (int)in.size(), &text[0], (int)text.size()));
+        text = Clean(text);
+        std::wstring title = path + o.nFileOffset;
+        title = title.substr(0, std::min<size_t>(title.rfind(L'.'), 60));
+        std::wstring base = title;
+        for (int i = 2; std::any_of(Songs.begin(), Songs.end(), [&](auto& s) { return Lower(s.first) == Lower(title); }); i++)
+            title = base + L" (" + std::to_wstring(i) + L")";
+        if (!text.empty() && Store(title, text)) { LoadSongs(); RowsT = 0; UseSong(title, text); ToastText = L"Sheet imported"; }
+        else ToastText = L"Nothing to import";
+        Toast = 3;
+    }
+    CloseHandle(f);
 }
 
 static void Click(int id) {
     if (id == SAMPLE && DisplayMusic.empty()) {   // Ode à Alegria (domínio público)
         SetWindowTextW(hEditSheet, L"u u i o o i u y t t y u u y y\r\nu u i o o i u y t t y u y t t");
         CurrentPos = 0;
+        CurrentSong.clear();
+        ReadSheet();
     }
-    if (id == SETTINGS || id == HELP || id == LIBRARY) { Page = id == SETTINGS ? 1 : id == HELP ? 2 : 3; PageT = 0; Modal.to = 1; SongPage = 0; Confirm = -1; }
-    if (id == CLOSE) {
+    if (id == SETTINGS || id == HELP || id == LIBRARY) { Page = id == SETTINGS ? 1 : id == HELP ? 2 : 3; PageT = 0; Modal.to = 1; SongPage = 0; Confirm = -1; if (id == LIBRARY) { SearchOpen = { 0, 0, 0, 240, 20 }; Buttons[SEARCH].r.Width = 110; SetWindowTextW(hEditSearch, L""); Filter(); RowsT = 0; for (Spring& r : RowShift) r = { 0, 0, 0, 260, 22 }; } }
+    if (id == SEARCH) {
+        const bool opening = SearchOpen.to < .5f;
+        SearchOpen.to = opening ? 1.0f : 0.0f;
+        Buttons[SEARCH].r.Width = opening ? 34.0f : 110.0f;   // aberto: só a lupa fecha
+        if (!opening && GetWindowTextLengthW(hEditSearch)) { SetWindowTextW(hEditSearch, L""); RowsT = 0; }
+    }
+    if (id >= VAR0 && id < COUNT && id - VAR0 != ThemeVar) { ThemeVar = id - VAR0; SetTheme(ThemeId, true); }
+    if (id == THEMES) { Page = 5; PageT = 0; Capturing = false; }
+    if (id == CLOSE && Page == 5) { Page = 1; PageT = 0; }
+    else if (id == CLOSE) {
         if (Page == 4)   // só marca como lido quando a pessoa fecha
             RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\KeyTide", L"SeenVersion", REG_SZ, Version, (DWORD)((wcslen(Version) + 1) * sizeof(wchar_t)));
         Modal.to = 0; Capturing = false;
@@ -859,16 +1180,41 @@ static void Click(int id) {
     if (id == BACK) GoBack();
     if (id == RESTART) { CurrentPos = 0; History.clear(); Slide.x = -60; }
     if (id == SAVESONG) SaveSong();
-    if (id == PREV || id == NEXT) { SongPage += id == NEXT ? 1 : -1; PageT = .4f; Confirm = -1; }
+    if (id == PREV || id == NEXT) { SongPage += id == NEXT ? 1 : -1; RowsT = 0; Confirm = -1; }
     if (id == ADDKEY) Capturing = !Capturing;
     if (id == RESETKEYS) { ResetKeys(); Capturing = false; }
     if (id >= KEY0 && id < ROW0) HotKeys.erase(HotKeys.begin() + (id - KEY0));
-    if (id >= ROW0 && id < DEL0) { UseSheet(Songs[SongPage * 5 + id - ROW0].second); Modal.to = 0; }
-    if (id >= DEL0) {
+    if (id >= ROW0 && id < DEL0) { const auto& song = Songs[View[SongPage * 5 + id - ROW0]]; UseSong(song.first, song.second); Modal.to = 0; }
+    if (id >= DEL0 && id < FAV0) {
         int row = id - DEL0;
         if (Confirm != row) Confirm = row;   // pede um segundo clique
-        else { RegDeleteKeyValueW(HKEY_CURRENT_USER, LibKey, Songs[SongPage * 5 + row].first.c_str()); LoadSongs(); Confirm = -1; SongPage = 0; }
+        else {
+            const std::wstring name = Songs[View[SongPage * 5 + row]].first;
+            for (const wchar_t* k : { LibKey, FavKey, PosKey }) RegDeleteKeyValueW(HKEY_CURRENT_USER, k, name.c_str());
+            if (name == CurrentSong) CurrentSong.clear();
+            LoadSongs(); RowsT = 0;
+        }
     }
+    if (id >= FAV0 && id < THEME0) {
+        const std::wstring name = Songs[View[SongPage * 5 + id - FAV0]].first;
+        DWORD one = 1;
+        const int page = SongPage;
+        std::map<std::wstring, int> before;
+        for (int i = 0; i < 5 && page * 5 + i < (int)View.size(); i++) before[Songs[View[page * 5 + i]].first] = i;
+        if (Favs.erase(name)) RegDeleteKeyValueW(HKEY_CURRENT_USER, FavKey, name.c_str());
+        else { Favs.insert(name); RegSetKeyValueW(HKEY_CURRENT_USER, FavKey, name.c_str(), REG_DWORD, &one, sizeof(one)); }
+        Filter();
+        SongPage = std::min(page, std::max(0, ((int)View.size() - 1) / 5));   // fica na mesma página
+        for (int i = 0; i < 5 && SongPage * 5 + i < (int)View.size(); i++) {
+            const std::wstring& now = Songs[View[SongPage * 5 + i]].first;
+            auto old = before.find(now);
+            RowShift[i] = { old == before.end() ? 62.0f : (old->second - i) * 62.0f, 0, 0, 260, 22 };
+            if (now == name) Buttons[FAV0 + i].s.v = 5;
+        }
+    }
+    if (id >= THEME0 && id < FAVONLY && id - THEME0 != ThemeId) SetTheme(id - THEME0, true);
+    if (id == FAVONLY) { FavOnly = !FavOnly; Filter(); RowsT = 0; }
+    if (id == IMPORT || id == EXPORT) { if (isPlaying) ReleaseAllNotes(); TextFile(id == EXPORT); }
     if (id == LINK) ShellExecuteW(NULL, L"open", L"https://vp-sheets.arijan.dev", NULL, NULL, SW_SHOWNORMAL);
     if (id == AUTOHIDE) AutoHide = !AutoHide;
     if (id == NOTATION) RealNotes = !RealNotes;
@@ -876,13 +1222,17 @@ static void Click(int id) {
         isPlaying = !isPlaying;
         ReadSheet();
         History.clear();
-        if (!isPlaying) { ReleaseAllNotes(); CurrentPos = 0; isKeyDown = false; CurrentPressedPreview.clear(); }
+        if (!isPlaying) { ReleaseAllNotes(); StorePos(); if (CurrentSong.empty()) CurrentPos = 0; isKeyDown = false; CurrentPressedPreview.clear(); }
     }
 }
 
 static const wchar_t* RegKey = L"Software\\KeyTide";
 static void Save() {
     ReadSheet();
+    StorePos();
+    RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, L"Variant", REG_DWORD, &ThemeVar, sizeof(ThemeVar));
+    RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, L"Theme", REG_DWORD, &ThemeId, sizeof(ThemeId));
+    RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, L"Current", REG_SZ, CurrentSong.c_str(), (DWORD)((CurrentSong.size() + 1) * sizeof(wchar_t)));
     RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, L"Feel", REG_DWORD, &Feel, sizeof(Feel));
     RegSetKeyValueW(HKEY_CURRENT_USER, RegKey, L"Keys", REG_BINARY, HotKeys.data(), (DWORD)(HotKeys.size() * sizeof(WORD)));
     DWORD st[4] = { (DWORD)Best, AutoHide, RealNotes, (DWORD)Total };
@@ -905,31 +1255,53 @@ static void Load() {
     n = 0;
     if (RegGetValueW(HKEY_CURRENT_USER, RegKey, L"Sheet", RRF_RT_REG_SZ, NULL, NULL, &n) || !n) return;
     std::wstring t(n / sizeof(wchar_t), L'\0');
-    if (!RegGetValueW(HKEY_CURRENT_USER, RegKey, L"Sheet", RRF_RT_REG_SZ, NULL, &t[0], &n)) SetWindowTextW(hEditSheet, Clean(t).c_str());
+    if (!RegGetValueW(HKEY_CURRENT_USER, RegKey, L"Sheet", RRF_RT_REG_SZ, NULL, &t[0], &n)) { SetWindowTextW(hEditSheet, Clean(t).c_str()); ReadSheet(); }
+    wchar_t cur[256] = L""; DWORD cs = sizeof(cur);
+    if (!RegGetValueW(HKEY_CURRENT_USER, RegKey, L"Current", RRF_RT_REG_SZ, NULL, cur, &cs)) CurrentSong = cur;
+    DWORD pos = 0, ps = sizeof(pos);
+    if (!CurrentSong.empty() && !RegGetValueW(HKEY_CURRENT_USER, PosKey, cur, RRF_RT_REG_DWORD, NULL, &pos, &ps) && pos < DisplayMusic.size()) CurrentPos = pos;
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    static HBRUSH paper = CreateSolidBrush(RGB(244, 237, 224));
+    static HBRUSH paper = NULL;
+    static COLORREF paperColor = 0;
     PointF m((short)LOWORD(lParam) / Scale, (short)HIWORD(lParam) / Scale);
-    if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP || msg == WM_COMMAND) Dirty = true;
+    if (msg == WM_LBUTTONUP || msg == WM_COMMAND) Dirty = true;
+    if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_KEYDOWN || msg == WM_COMMAND || msg == WM_SIZE) { Animating = true; if (msg != WM_MOUSEMOVE) Dirty = true; }
     switch (msg) {
     case WM_CREATE: {
-        hEditSheet = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL, (int)(38 * Scale), (int)(152 * Scale), (int)(488 * Scale), (int)(166 * Scale), hwnd, (HMENU)ID_EDIT_SHEET, NULL, NULL);
+        hEditSheet = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL, (int)(38 * Scale), (int)(318 * Scale), (int)(488 * Scale), (int)(136 * Scale), hwnd, (HMENU)ID_EDIT_SHEET, NULL, NULL);
         SetWindowSubclass(hEditSheet, EditProc, 0, 0);
         HFONT font = CreateFontW(-(int)(19 * Scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Georgia");
         SendMessageW(hEditSheet, WM_SETFONT, (WPARAM)font, TRUE);
-        SetTimer(hwnd, ID_TIMER_CHECK, 10, NULL);
         SendMessageW(hEditSheet, EM_SETLIMITTEXT, 200000, 0);
         hEditName = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, (int)(40 * Scale), (int)(108 * Scale), (int)(350 * Scale), (int)(24 * Scale), hwnd, NULL, NULL, NULL);
         SendMessageW(hEditName, WM_SETFONT, (WPARAM)font, TRUE);
         SendMessageW(hEditName, EM_SETLIMITTEXT, 60, 0);
+        hEditSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, (int)(62 * Scale), (int)(151 * Scale), (int)(180 * Scale), (int)(24 * Scale), hwnd, NULL, NULL, NULL);
+        SendMessageW(hEditSearch, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(hEditSearch, EM_SETLIMITTEXT, 60, 0);
+        SendMessageW(hEditSearch, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search");
+        DWORD theme = 0, size = sizeof(theme);
+        RegGetValueW(HKEY_CURRENT_USER, RegKey, L"Theme", RRF_RT_REG_DWORD, NULL, &theme, &size);
+        DWORD var = 0, vs = sizeof(var);
+        RegGetValueW(HKEY_CURRENT_USER, RegKey, L"Variant", RRF_RT_REG_DWORD, NULL, &var, &vs);
+        ThemeVar = var < 4 ? var : 0;
+        SetTheme(theme < ThemeCount ? theme : 0, false);
         Load();
     } break;
     case WM_CTLCOLOREDIT:
-        SetBkColor((HDC)wParam, RGB(244, 237, 224));
-        SetTextColor((HDC)wParam, RGB(20, 33, 61));
+        if (!paper || paperColor != Cream.ToCOLORREF()) {
+            if (paper) DeleteObject(paper);
+            paperColor = Cream.ToCOLORREF();
+            paper = CreateSolidBrush(paperColor);
+        }
+        SetBkColor((HDC)wParam, paperColor);
+        SetTextColor((HDC)wParam, Navy.ToCOLORREF());
         return (LRESULT)paper;
     case WM_ERASEBKGND: return 1;
+    case WM_ENTERSIZEMOVE: SetTimer(hwnd, ID_TIMER_CHECK, 10, NULL); break;   // só ao arrastar
+    case WM_EXITSIZEMOVE: KillTimer(hwnd, ID_TIMER_CHECK); break;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (Capturing) {
             if (wParam == VK_ESCAPE) Capturing = false;
@@ -942,23 +1314,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
         static HDC mem = NULL;
+        static Bitmap* canvas = nullptr;
         int w = (int)(560 * Scale), h = (int)(644 * Scale);
-        if (!mem) { // buffer criado uma única vez: é o que tira o engasgo
+        if (!mem) {
+            BITMAPINFO bi = {};
+            bi.bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB };
+            void* bits = nullptr;
             mem = CreateCompatibleDC(dc);
-            SelectObject(mem, CreateCompatibleBitmap(dc, w, h));
+            SelectObject(mem, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0));
+            canvas = new Bitmap(w, h, w * 4, PixelFormat32bppPARGB, (BYTE*)bits);
         }
-        { Graphics g(mem); g.ScaleTransform(Scale, Scale); Draw(g); }
+        { Graphics g(canvas); g.ScaleTransform(Scale, Scale); Draw(g); }
         BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
     } break;
     case WM_TIMER: Tick(); Frame(hwnd); break;
     case WM_COMMAND:
-        if (HIWORD(wParam) == EN_CHANGE) { ReadSheet(); LastTouch = NowMs(); }
+        if (HIWORD(wParam) == EN_CHANGE) {
+            if ((HWND)lParam == hEditSheet) { StorePos(); CurrentSong.clear(); ReadSheet(); }
+            else if ((HWND)lParam == hEditSearch) Filter();
+            LastTouch = NowMs();
+        }
         break;
     case WM_MOUSEMOVE: {
         static LPARAM lastPos = -1;
         if (lParam != lastPos) { lastPos = lParam; LastTouch = NowMs(); }
         int over = Hit(m);
+        if (over == LIBRARY || over == SETTINGS || over == HELP) Glide.to = Buttons[over].r.X;
         if (Pressed < 0)
             for (int i = 0; i < COUNT; i++) Buttons[i].s.to = i == over ? 1.05f : 1.0f;
         if (over >= 0) SetCursor(LoadCursor(NULL, IDC_HAND));
@@ -967,7 +1349,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SetFocus(hwnd); // tira o cursor da partitura
         LastTouch = NowMs();
         Pressed = Hit(m);
-        if (Page == 0 && m.Y > 612 && !DisplayMusic.empty()) {   // clicar na barra muda o trecho
+        if (Page == 0 && m.Y >= 468 && m.Y <= 492 && !DisplayMusic.empty()) {   // clicar na barra muda o trecho
             CurrentPos = (size_t)(std::clamp((m.X - 24) / 512, 0.0f, 1.0f) * (DisplayMusic.size() - 1));
             size_t open = DisplayMusic.rfind(L'[', CurrentPos), close = DisplayMusic.rfind(L']', CurrentPos);
             if (open != std::wstring::npos && (close == std::wstring::npos || close < open)) CurrentPos = open;
@@ -1024,7 +1406,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int n) {
     tc.hCursor = LoadCursor(NULL, IDC_SIZEWE);
     RegisterClassW(&tc);
     hTab = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"KeyTideTab", L"", WS_POPUP, 0, 0, 30, 96, hwnd, NULL, h, NULL);
-    timeBeginPeriod(1);
+    bool precise = false;
     MSG msg = {};
     while (msg.message != WM_QUIT) {
         if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -1032,12 +1414,17 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int n) {
             DispatchMessageW(&msg);
         }
         else {
-            MsgWaitForMultipleObjects(0, NULL, FALSE, (isPlaying || Animating) ? 1 : 8, QS_ALLINPUT);
+            bool busy = isPlaying || Animating || !Queue.empty();
+            if (busy != precise) { busy ? timeBeginPeriod(1) : timeEndPeriod(1); precise = busy; }
+            // dorme até o próximo quadro em vez de acordar a cada 2 ms
+            DWORD frame = (DWORD)std::clamp(FrameLast + FramePeriod - NowMs(), 1.0, 16.0);
+            DWORD wait = !Queue.empty() ? 1 : isPlaying ? (Animating ? std::min<DWORD>(frame, 4) : 4) : Animating ? frame : INFINITE;
+            MsgWaitForMultipleObjects(0, NULL, FALSE, wait, QS_ALLINPUT);
         }
         Tick();
         Frame(hwnd);
     }
-    timeEndPeriod(1);
+    if (precise) timeEndPeriod(1);
     GdiplusShutdown(token);
     return 0;
 }
