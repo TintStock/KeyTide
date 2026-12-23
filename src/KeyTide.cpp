@@ -101,8 +101,13 @@ static std::wstring Clean(const std::wstring& in, int* removed = nullptr) {
     for (wchar_t c : in) {
         if (c == L'\r') continue;
         if (c == L'\n') out += L"\r\n";
-        else if (!wcschr(Invalid, c)) out += c;
-        else if (removed) ++*removed;
+        else if (wcschr(Invalid, c)) { if (removed) ++*removed; }
+        else if (c == L']') {   // "[]" não é acorde: remove os dois (vale para "[ ]" e "[[]]")
+            size_t p = out.find_last_not_of(L" \t\r\n/");
+            if (p != std::wstring::npos && out[p] == L'[') { out.erase(p, 1); if (removed) *removed += 2; }
+            else out += c;
+        }
+        else out += c;
     }
     return out;
 }
@@ -118,6 +123,20 @@ LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UIN
         return 0;
     }
     if (msg == WM_CHAR && wParam && wcschr(Invalid, (wchar_t)wParam)) return 0;
+    if (msg == WM_CHAR && wParam == L']') {   // digitando: "[" seguido de "]" some
+        std::wstring now(GetWindowTextLengthW(hwnd) + 1, L'\0');
+        now.resize(GetWindowTextW(hwnd, &now[0], (int)now.size()));
+        DWORD from = 0, to = 0;
+        SendMessageW(hwnd, EM_GETSEL, (WPARAM)&from, (LPARAM)&to);
+        size_t p = from ? now.find_last_not_of(L" \t\r\n/", from - 1) : std::wstring::npos;
+        if (p != std::wstring::npos && now[p] == L'[') {
+            const std::wstring between = now.substr(p + 1, from - p - 1);
+            SendMessageW(hwnd, EM_SETSEL, p, to);
+            SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)between.c_str());
+            ToastText = L"Empty brackets [] removed"; Toast = 3;
+            return 0;
+        }
+    }
     if (msg == WM_PASTE && OpenClipboard(hwnd)) {
         std::wstring text;
         if (HANDLE h = GetClipboardData(CF_UNICODETEXT))
@@ -160,6 +179,13 @@ static double Human(double mean, double dev, double lo, double hi) {
     return std::clamp(d(Gen), lo, hi);
 }
 
+// Reação humana tem "cauda": quase sempre rápida, de vez em quando bem mais lenta.
+static double Skewed(double mean, double dev, double tail, double lo, double hi) {
+    std::exponential_distribution<> late(1.0 / tail);
+    return std::clamp(Human(mean - tail, dev, lo, hi) + late(Gen), lo, hi);
+}
+static bool Chance(double p) { return std::bernoulli_distribution(p)(Gen); }
+
 // Para tudo na hora (botão Stop ou fechar a janela).
 static void ReleaseAllNotes() {
     Queue.clear();
@@ -169,12 +195,17 @@ static void ReleaseAllNotes() {
     BusyUntil = 0;
 }
 
-// Você soltou o atalho: cada dedo levanta em um momento um pouco diferente.
+// Você soltou o atalho: a mão levanta junta, com pequenas diferenças entre os dedos.
 static void ReleaseCurrentNotes() {
-    double now = NowMs();
+    if (CurrentNotes.empty()) return;
+    double now = NowMs(), held = now - CurrentNotes.front().downAt;
+    // Toque curto sai seco; nota longa sai com mais calma.
+    double style = held < 150 ? 0.7 : held > 800 ? 1.3 : 1.0;
+    double lift = now + Skewed(34, 9, 9, 10, 85) * style * Pace;
     for (const Note& n : CurrentNotes) {
-        double t = now + Human(35, 15, 8, 80) * Pace;
-        t = std::max(t, n.downAt + Human(65, 15, 40, 100)); // toque rápido ainda soa
+        double t = lift + Human(0, 6, -12, 14);
+        if (CurrentNotes.size() > 1 && Chance(0.08)) t += Human(24, 8, 10, 45);   // um dedo "esquece"
+        t = std::max({ t, now + 6, n.downAt + Human(65, 15, 40, 100) });          // toque rápido ainda soa
         Queue.insert({ t, { n.vk, true } });
     }
     CurrentNotes.clear();
@@ -190,7 +221,9 @@ static std::wstring GetNextKeys(const std::wstring& text) {
             size_t end = text.find(L']', start);
             if (end == std::wstring::npos) { CurrentPos = text.size(); return text.substr(start); }
             CurrentPos = end + 1;
-            return text.substr(start, end - start);
+            const std::wstring group = text.substr(start, end - start);
+            if (group.find_first_not_of(L" \t\r\n/^[") == std::wstring::npos) continue;   // vazio: não gasta um toque
+            return group;
         }
         CurrentPos++;
         return std::wstring(1, c);
@@ -267,42 +300,80 @@ static void PressNextNote() {
 
     const std::wstring shown = keys;
     keys.erase(std::remove_if(keys.begin(), keys.end(), [](wchar_t c) { return iswspace(c) != 0; }), keys.end());
-    // Um pianista costuma "rolar" o acorde do grave para o agudo.
     std::stable_sort(keys.begin(), keys.end(), [](wchar_t a, wchar_t b) { return Pitch(a) < Pitch(b); });
-    if (keys.size() > 1 && Human(0, 1, -3, 3) > 1.3) {   // às vezes um dedo chega antes
+
+    static double lastPress = 0, lastCenter = 36, played = 0, tired = 0;
+    static bool leftLeads = true;                 // qual mão costuma chegar antes
+    double now = NowMs(), since = now - lastPress;
+    if (since > 8000) played = 0;                 // parou um tempo: precisa aquecer de novo
+    tired = std::max(0.0, tired - since / 400.0); // descansar recupera
+    tired = std::min(tired + 1, 300.0);
+    const double warm = 1.0 + 0.3 * std::max(0.0, 1.0 - played++ / 10.0);
+    const double effort = warm * (1.0 + tired / 2000.0);   // no máximo +15% de cansaço
+
+    Pace = std::clamp(0.85 * Pace + 0.15 + Human(0, 0.06, -0.15, 0.15), 0.75, 1.3);
+
+    // Acorde aberto é tocado com duas mãos: divide no maior vão entre as notas.
+    size_t split = 0;
+    if (keys.size() > 1 && Pitch(keys.back()) - Pitch(keys.front()) >= 14) {
+        int widest = 0;
+        for (size_t i = 1; i < keys.size(); i++) {
+            int gap = Pitch(keys[i]) - Pitch(keys[i - 1]);
+            if (gap > widest) { widest = gap; split = i; }
+        }
+    }
+    const bool rolled = keys.size() > 2 && Chance(0.12);   // às vezes "rola" o acorde de propósito
+
+    // A nota mais aguda (melodia) costuma soar um pouco antes das outras.
+    if (!rolled && keys.size() > 1 && Chance(0.4))
+        std::rotate(keys.begin() + split, keys.end() - 1, keys.end());
+    else if (!rolled && keys.size() > 2 && Chance(0.1)) {   // um dedo chega fora de ordem
         std::uniform_int_distribution<size_t> pick(0, keys.size() - 2);
         size_t i = pick(Gen);
         std::swap(keys[i], keys[i + 1]);
     }
-
-    Pace = std::clamp(0.85 * Pace + 0.15 + Human(0, 0.06, -0.15, 0.15), 0.75, 1.3);
+    if (Chance(0.08)) leftLeads = !leftLeads;
+    size_t second = split;                        // onde começa a segunda mão
+    if (split && !leftLeads) {
+        second = keys.size() - split;
+        std::rotate(keys.begin(), keys.begin() + split, keys.end());
+    }
 
     // "Perceber": saltos grandes no teclado pedem mais tempo; trechos rápidos, menos.
-    static double lastPress = 0, lastCenter = 36;
-    double now = NowMs(), since = now - lastPress, center = 0;
+    double center = 0;
     for (wchar_t c : keys) center += Pitch(c);
     center /= std::max<size_t>(1, keys.size());
     const double feel = Feel == 0 ? 0.35 : Feel == 1 ? 1.0 : 1.7;
     const double fast = std::clamp(since / 400.0, 0.4, 1.0);
-    double react = (Human(11, 5, 2, 26) + std::min(std::abs(center - lastCenter), 30.0) * 0.35) * fast;
-    if (since > 250 && Human(0, 1, -3, 3) > 1.8) react += Human(28, 10, 10, 50);   // leve hesitação
+    double react = (Skewed(12, 4, 5, 2, 40) + std::min(std::abs(center - lastCenter), 30.0) * 0.35) * fast * effort;
+    react += std::min<size_t>(keys.size(), 6) * 1.2;   // acorde grande: preparar a mão
+    if (since > 250 && Chance(0.035)) react += Human(28, 10, 10, 50);   // leve hesitação
+    if (since > 2000) react += Human(20, 8, 5, 40);                     // "respira" antes de voltar
     lastPress = now; lastCenter = center;
 
     double t = std::max(now + react * feel, BusyUntil);
-    int previous = -1;
+    bool first = true, shiftDown = false;
+    auto liftShift = [&] {
+        if (!shiftDown) return;
+        t += Human(8, 3, 4, 14);
+        Queue.insert({ t, { VK_SHIFT, true } });
+        t += Human(4, 1, 2, 7);
+        shiftDown = false;
+    };
 
-    for (wchar_t ch : keys) {
-        if (iswspace(ch)) continue;
+    for (size_t i = 0; i < keys.size(); i++) {
+        const wchar_t ch = keys[i];
         auto [vk, shift] = CharToVkShift(ch);
         if (vk == 0) continue;
 
-        if (previous >= 0) {   // intervalo antes deste dedo
-            bool otherHand = std::abs(Pitch(ch) - previous) >= 14;
-            double gap = otherHand ? Human(6, 6, 0, 22) : Human(11, 5, 2, 28);
-            if (Human(0, 1, -3, 3) > 1.7) gap += Human(15, 5, 6, 26);
-            t += gap * feel * Pace;
+        if (!shift) liftShift();
+        if (!first) {   // intervalo antes deste dedo
+            double gap = second && i == second ? Human(9, 5, 0, 24)   // entre as mãos
+                : rolled ? Human(24, 6, 12, 40)
+                : Human(6, 3, 1, 16);                                 // dedos da mesma mão
+            t += gap * feel * Pace * effort;
         }
-        previous = Pitch(ch);
+        first = false;
 
         // Nota repetida ainda abaixada: levanta o dedo antes de tocar de novo.
         bool pending = false;
@@ -315,18 +386,15 @@ static void PressNextNote() {
             t += Human(25, 6, 15, 40);
         }
 
-        if (shift) {
+        if (shift && !shiftDown) {   // segura o Shift para várias teclas pretas seguidas
             Queue.insert({ t, { VK_SHIFT, false } });
             t += Human(6, 2, 3, 10);
+            shiftDown = true;
         }
         Queue.insert({ t, { vk, false } });
         CurrentNotes.push_back({ vk, t, ch });
-        if (shift) {
-            t += Human(8, 3, 4, 14);
-            Queue.insert({ t, { VK_SHIFT, true } });
-        }
-
     }
+    liftShift();
 
     BusyUntil = t;
     CurrentPressedPreview = shown;
@@ -571,7 +639,7 @@ static void Card(Graphics& g, float y, float h, float dx, const wchar_t* title, 
 }
 
 // Settings e How to Play: cada peça chega de um lado e se encaixa.
-static const wchar_t* Version = L"1.5.2";
+static const wchar_t* Version = L"1.6.1";
 static bool ShowLog = false;   // novidades: aparece uma vez por versão
 
 // Entrada suave: cresce a partir do centro, passa um pouco do ponto e assenta.
@@ -666,9 +734,9 @@ static void DrawOverlay(Graphics& g) {
             });
         }
     } else if (Page == 4) {
-        Text(g, L"Version 1.5.2 (Final)", RectF(24 - in(1), 78, 500, 24), 15, Muted);
-        Card(g, 112, 108, -in(1), L"96 looks", L"24 color themes, each in Original, Inverted, Deep and Tinted.");
-        Card(g, 230, 108, in(2), L"Animated search", L"The magnifier in the Library opens into a search field.");
+        Text(g, L"Version 1.6.1", RectF(24 - in(1), 78, 500, 24), 15, Muted);
+        Card(g, 112, 108, -in(1), L"More human", L"Two hands, melody first, rolled chords, natural release, warm-up and Shift held like a real player.");
+        Card(g, 230, 108, in(2), L"Fixes", L"Empty brackets [] are removed from sheets.");
     } else {
         Round(g, RectF(24 - in(1), 98, 380, 42), 12, Cream);
         DrawButton(g, SAVESONG, L"Save", Coral, Cream, -in(1));

@@ -14,6 +14,11 @@ It does **not** play a song by itself: each press of `-` `=` `[` `]` types the n
 - Animated interface, streaks and levels
 - Optional Auto Hide: the window tucks to the side while you play
 
+## New in 1.6.1
+- More human playing: two hands, melody lead, occasional rolled chords, natural release, warm-up and light fatigue
+- Shift stays held across consecutive black keys
+- Fixed: empty brackets `[]` are now invalid and removed from sheets
+
 ## 1.5.2 (Final)
 KeyTide by ColorStock's / TintStock's is not officially dead, but its Owner has practically stopped active development and moved on to other things. From now on, the Owner will only fix bugs if there really is one. Thank you for playing.
 
